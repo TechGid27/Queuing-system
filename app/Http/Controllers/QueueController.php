@@ -174,25 +174,33 @@ class QueueController extends Controller
         return $general ?: $overflowNames();
     }
 
-    // ─── TV Display ──────────────────────────────────────────────────────────────
+    // ─── TV Display (all active departments) ──────────────────────────────────
 
     public function tv(Request $request)
     {
         $departments = Department::active()->orderBy('name')->get();
-        $selectedDepartment = $this->resolveDepartment($request);
-        $state = $this->queueState($selectedDepartment);
-        extract($state);
-        $queuePaused = (bool) $selectedDepartment?->queue_paused;
-        $avgServeTime = $this->metrics->averageServeMinutes($selectedDepartment?->id);
-        $counters = $selectedDepartment
-            ? \App\Models\Counter::where('department_id', $selectedDepartment->id)
-                ->where('is_active', true)
-                ->with('purposes')
-                ->orderBy('id')
-                ->get()
-            : collect();
+        $lunchEnd = DB::table('settings')->where('key', 'lunch_break_end')->value('value') ?: '13:30';
 
-        return view('tv', compact('currentNumber', 'currentServing', 'currentServings', 'servingCount', 'nextNumber', 'waitingCount', 'waitingList', 'queuePaused', 'avgServeTime', 'departments', 'selectedDepartment', 'counters'));
+        $departmentStates = $departments->mapWithKeys(function ($department) use ($lunchEnd) {
+            $paused = (bool) $department->queue_paused;
+
+            return [$department->id => [
+                'state' => $this->queueState($department),
+                'counters' => Counter::where('department_id', $department->id)
+                    ->where('is_active', true)
+                    ->with('purposes')
+                    ->orderBy('id')
+                    ->get(),
+                'queuePaused' => $paused,
+                'pauseSource' => $paused
+                    ? ($department->lunch_break_paused ? 'lunch' : 'manual')
+                    : null,
+                'avgServeTime' => $this->metrics->averageServeMinutes($department->id),
+                'lunchEnd' => $lunchEnd,
+            ]];
+        });
+
+        return view('tv', compact('departments', 'departmentStates', 'lunchEnd'));
     }
 
     // ─── Index (Public + Student View) ────────────────────────────────────────
@@ -206,42 +214,35 @@ class QueueController extends Controller
             return redirect()->route($user->role === 'admin' ? 'admin.overview' : 'admin.queue');
         }
 
-        $myTicket = null;
-        $myPosition = null;
+        $departments = Department::active()->orderBy('name')->get();
+
         if ($guest) {
             Auth::shouldUse('student');
+
             $myTicket = QueueEntry::where('guest_id', $guest->id)
                 ->where('queue_date', today()->toDateString())
                 ->whereIn('status', ['waiting', 'serving'])
                 ->latest()
                 ->first();
-        }
 
-        $departments = Department::active()->orderBy('name')->get();
-        $selectedDepartment = $this->resolveDepartment($request, $myTicket);
-        $state = $this->queueState($selectedDepartment);
-        extract($state);
+            $selectedDepartment = $this->resolveDepartment($request, $myTicket);
 
-        if ($myTicket && $myTicket->status === 'waiting') {
-            $myPosition = QueueEntry::where('department_id', $myTicket->department_id)
-                ->where('queue_date', today()->toDateString())
-                ->where('status', 'waiting')
+            $myPosition = null;
+            if ($myTicket && $myTicket->status === 'waiting') {
+                $myPosition = QueueEntry::where('department_id', $myTicket->department_id)
+                    ->where('queue_date', today()->toDateString())
+                    ->where('status', 'waiting')
                     ->where('id', '<=', $myTicket->id)
                     ->count();
-        }
+            }
 
-        $purposes = \App\Models\Purpose::where('is_active', true)->orderBy('name', 'asc')->get();
-        $queuePaused = (bool) $selectedDepartment?->queue_paused;
-        $avgServeTime = $this->metrics->averageServeMinutes($selectedDepartment?->id);
+            $purposes = \App\Models\Purpose::where('is_active', true)->orderBy('name', 'asc')->get();
+            $state = $this->queueState($selectedDepartment);
+            extract($state);
 
-        $pauseSource = $queuePaused
-            ? ($selectedDepartment?->lunch_break_paused ? 'lunch' : 'manual')
-            : null;
-        $lunchEnd = $selectedDepartment
-            ? (DB::table('settings')->where('key', 'lunch_break_end')->value('value') ?: '13:30')
-            : null;
+            $queuePaused = (bool) $selectedDepartment?->queue_paused;
+            $avgServeTime = $this->metrics->averageServeMinutes($selectedDepartment?->id);
 
-        if ($guest) {
             $myTicketWindows = $myTicket ? $this->windowNamesFor($myTicket) : [];
             $purposeWindowMap = [];
             foreach ($purposes as $purpose) {
@@ -252,50 +253,38 @@ class QueueController extends Controller
             return view('student.index', compact('currentNumber', 'nextNumber', 'waitingCount', 'purposes', 'myTicket', 'myPosition', 'queuePaused', 'avgServeTime', 'departments', 'selectedDepartment', 'myTicketWindows', 'purposeWindowMap'));
         }
 
+        // Public dashboard: one queue card per active department.
+        $lunchEnd = DB::table('settings')->where('key', 'lunch_break_end')->value('value') ?: '13:30';
+        $departmentStates = $departments->mapWithKeys(function ($department) use ($lunchEnd) {
+            $paused = (bool) $department->queue_paused;
+
+            return [$department->id => [
+                'state' => $this->queueState($department),
+                'avgServeTime' => $this->metrics->averageServeMinutes($department->id),
+                'queuePaused' => $paused,
+                'pauseSource' => $paused
+                    ? ($department->lunch_break_paused ? 'lunch' : 'manual')
+                    : null,
+                'lunchEnd' => $lunchEnd,
+            ]];
+        });
+
         return view('dashboard', compact(
-            'currentNumber',
-            'nextNumber',
-            'waitingCount',
-            'currentServings',
-            'servingCount',
-            'waitingList',
-            'purposes',
-            'queuePaused',
-            'pauseSource',
-            'lunchEnd',
-            'avgServeTime',
             'departments',
-            'selectedDepartment'
+            'departmentStates',
+            'lunchEnd'
         ));
     }
 
-    // ─── API: Get Status (for polling fallback) ──────────────────────────────
-
-    public function getStatus(Request $request)
+    /**
+     * Shared per-department status payload (cached 3s) used by both the
+     * single-department poll and the all-departments dashboard poll.
+     */
+    private function departmentStatusPayload(?Department $selectedDepartment): array
     {
-        $guest = Auth::guard('student')->user();
-        $departmentId = $request->integer('department_id');
-        $selectedDepartment = $departmentId
-            ? Department::active()->find($departmentId)
-            : Department::active()->orderBy('name')->first();
-
-        if (! $selectedDepartment && $guest && $departmentId) {
-            $ownsActiveTicket = QueueEntry::where('guest_id', $guest->id)
-                ->where('department_id', $departmentId)
-                ->where('queue_date', today()->toDateString())
-                ->whereIn('status', ['waiting', 'serving'])
-                ->exists();
-
-            if ($ownsActiveTicket) {
-                $selectedDepartment = Department::find($departmentId);
-            }
-        }
-
-        // Hot polling path (every 5s per open tab): cache the shared
-        // department state for 3s so parallel polls skip all DB queries.
-        // Per-guest `my_ticket` is computed below and never cached.
         $cacheKey = 'queue_status_dept_'.($selectedDepartment?->id ?? 'none');
-        $payload = Cache::remember($cacheKey, 3, function () use ($selectedDepartment) {
+
+        return Cache::remember($cacheKey, 3, function () use ($selectedDepartment) {
             $state = $this->queueState($selectedDepartment);
 
             return [
@@ -335,9 +324,51 @@ class QueueController extends Controller
                 'pause_source' => $selectedDepartment?->queue_paused
                     ? ($selectedDepartment->lunch_break_paused ? 'lunch' : 'manual')
                     : null,
+                'lunch_end' => DB::table('settings')->where('key', 'lunch_break_end')->value('value') ?: '13:30',
                 'avg_serve_mins' => $this->metrics->averageServeMinutes($selectedDepartment?->id),
             ];
         });
+    }
+
+    // ─── API: Get Status (for polling fallback) ──────────────────────────────
+
+    public function getStatus(Request $request)
+    {
+        $guest = Auth::guard('student')->user();
+
+        // All-departments mode: one payload per active department so the
+        // public dashboard can poll every queue with a single request.
+        if ($request->boolean('all')) {
+            $departments = Department::active()->orderBy('name')->get();
+
+            return response()->json([
+                'departments' => $departments
+                    ->map(fn ($department) => $this->departmentStatusPayload($department))
+                    ->values(),
+            ]);
+        }
+
+        $departmentId = $request->integer('department_id');
+        $selectedDepartment = $departmentId
+            ? Department::active()->find($departmentId)
+            : Department::active()->orderBy('name')->first();
+
+        if (! $selectedDepartment && $guest && $departmentId) {
+            $ownsActiveTicket = QueueEntry::where('guest_id', $guest->id)
+                ->where('department_id', $departmentId)
+                ->where('queue_date', today()->toDateString())
+                ->whereIn('status', ['waiting', 'serving'])
+                ->exists();
+
+            if ($ownsActiveTicket) {
+                $selectedDepartment = Department::find($departmentId);
+            }
+        }
+
+        // Hot polling path (every 5s per open tab): cache the shared
+        // department state for 3s so parallel polls skip all DB queries.
+        // Per-guest `my_ticket` is computed below and never cached.
+        $payload = $this->departmentStatusPayload($selectedDepartment);
         $myTicket = null;
 
         if ($guest && $selectedDepartment) {
