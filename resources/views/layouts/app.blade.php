@@ -243,7 +243,9 @@
 
 @else
 {{-- ── Guest / Auth Layout (no sidebar, centered) ── --}}
-<div class="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+{{-- m-auto instead of items-center: auto margins collapse to 0 when the
+     content is taller than the viewport, so tall pages stay scrollable. --}}
+<div class="min-h-screen bg-slate-100 flex flex-col p-4">
     @if(session('success'))
         <div class="fixed top-5 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 bg-green-50 border border-green-200 text-green-800 text-sm px-4 py-3 rounded-xl shadow-lg">
             <i class="bi bi-check-circle-fill text-green-500"></i> {{ session('success') }}
@@ -254,7 +256,9 @@
             <i class="bi bi-exclamation-triangle-fill text-yellow-500"></i> {{ session('warning') }}
         </div>
     @endif
-    @yield('content')
+    <div class="w-full m-auto">
+        @yield('content')
+    </div>
 </div>
 @endauth
 
